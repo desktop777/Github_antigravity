@@ -1,12 +1,12 @@
-name: Antigravity 330m Runner + Google Drive Sync
+name: Antigravity 330m Runner + Remote Control + Drive Sync
 
 on:
   workflow_dispatch:
     inputs:
-      prompt:
-        description: 'Task prompt for Google Antigravity'
-        required: true
-        default: 'Continue working on the current project and update task.md'
+      initial_prompt:
+        description: 'Optional first prompt (leave blank to just open web terminal)'
+        required: false
+        default: ''
       resume_last:
         description: 'Resume previous conversation from Drive? (true/false)'
         required: true
@@ -21,71 +21,132 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rclone & Google Antigravity CLI
+      - name: Install Dependencies (Rclone, ttyd, Cloudflared, Antigravity CLI)
         run: |
-          curl -fsSL https://rclone.org | sudo bash
-          curl -fsSL https://antigravity.google | bash
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          sudo apt-get update -y && sudo apt-get install -y util-linux curl tar unzip
+
+          # 1. Install Rclone (official install script)
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+          # 2. Install ttyd binary from GitHub Releases
+          curl -fsSL https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 -o /tmp/ttyd
+          sudo install -m 755 /tmp/ttyd /usr/local/bin/ttyd
+
+          # 3. Install cloudflared binary from GitHub Releases
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared
+
+          # 4. Install Antigravity CLI (agy)
+          # NOTE: https://antigravity.google is an HTML webpage, not a bash script.
+          # Replace the line below with your actual agy binary download URL or npm/tarball install:
+          # curl -fsSL "<DIRECT_URL_TO_AGY_BINARY>" -o /tmp/agy && sudo install -m 755 /tmp/agy /usr/local/bin/agy
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Restore Account, Chat History & Project Files from Google Drive
         env:
           RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
           GEMINI_CONFIG_B64: ${{ secrets.GEMINI_CONFIG_B64 }}
-          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
         run: |
           mkdir -p ~/.config/rclone ~/.gemini
-          echo "$RCLONE_CONFIG_B64" | base64 -d > ~/.config/rclone/rclone.conf
 
-          if [ -n "$GCP_SA_KEY" ]; then
-            echo "$GCP_SA_KEY" > /tmp/gcp-key.json
-            echo "GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-key.json" >> $GITHUB_ENV
-            echo "AGY_ADC_AUTH=true" >> $GITHUB_ENV
+          if [ -z "$RCLONE_CONFIG_B64" ]; then
+            echo "ERROR: RCLONE_CONFIG_B64 secret is missing!"
+            exit 1
           fi
 
-          # Restore account session, settings, MCP config & chat history
+          echo "$RCLONE_CONFIG_B64" | tr -d '\n\r ' | base64 -d > ~/.config/rclone/rclone.conf
+
           if rclone lsf "gdrive:Antigravity_Backup/gemini_state" >/dev/null 2>&1; then
-            echo "Restoring ~/.gemini from Google Drive..."
+            echo "[Sync] Restoring ~/.gemini from Google Drive..."
             rclone sync "gdrive:Antigravity_Backup/gemini_state" "$HOME/.gemini" --transfers 8
           elif [ -n "$GEMINI_CONFIG_B64" ]; then
-            echo "Bootstrapping ~/.gemini from GitHub Secret..."
-            echo "$GEMINI_CONFIG_B64" | base64 -d | tar -xz -C "$HOME/.gemini"
+            echo "[Sync] Bootstrapping ~/.gemini from GitHub Secret..."
+            echo "$GEMINI_CONFIG_B64" | tr -d '\n\r ' | base64 -d | tar -xz -C "$HOME/.gemini"
+          else
+            echo "WARNING: No Google Drive state and no GEMINI_CONFIG_B64 secret found."
           fi
 
-          # Restore project files from Google Drive
           if rclone lsf "gdrive:Antigravity_Backup/project_files" >/dev/null 2>&1; then
-            echo "Restoring project files from Google Drive..."
+            echo "[Sync] Restoring project files from Google Drive..."
             rclone copy "gdrive:Antigravity_Backup/project_files" "$GITHUB_WORKSPACE" \
               --exclude ".git/**" \
               --exclude ".github/**" \
               --transfers 8
           fi
 
-      - name: Run Antigravity & Keep Awake for 330 Minutes
+      - name: Start Web Terminal, Cloudflare Tunnel & Keep Awake (320m)
+        env:
+          TTYD_AUTH: ${{ secrets.TTYD_AUTH }}
+          INITIAL_PROMPT: ${{ github.event.inputs.initial_prompt }}
+          RESUME_LAST: ${{ github.event.inputs.resume_last }}
         run: |
+          export PATH="$HOME/.local/bin:$PATH"
+
           backup_now() {
-            echo "[Sync] Backing up account state, chat history & project files at $(date -u)..."
+            echo "[Sync] Saving account state, chat history & project files at $(date -u)..."
             rclone sync "$HOME/.gemini" "gdrive:Antigravity_Backup/gemini_state" \
               --exclude "*.lock" \
-              --transfers 8
+              --transfers 8 || true
             rclone sync "$GITHUB_WORKSPACE" "gdrive:Antigravity_Backup/project_files" \
               --exclude ".git/**" \
+              --exclude ".github/**" \
               --exclude "node_modules/**" \
               --exclude "__pycache__/**" \
-              --transfers 8
-            echo "[Sync] Done."
+              --transfers 8 || true
+            echo "[Sync] Backup complete."
           }
 
           trap backup_now EXIT
 
-          if [ "${{ github.event.inputs.resume_last }}" = "true" ]; then
-            agy --dangerously-skip-permissions -c -p "${{ github.event.inputs.prompt }}" || true
-          else
-            agy --dangerously-skip-permissions -p "${{ github.event.inputs.prompt }}" || true
+          # Verify agy is installed before starting ttyd
+          if ! command -v agy >/dev/null 2>&1; then
+            echo "ERROR: 'agy' binary not found in PATH. Add its download command in the Install step."
+            exit 1
           fi
 
-          echo "Staying awake for 330 minutes (auto-saving to Google Drive every 10 min)..."
-          for i in $(seq 1 330); do
-            echo "[Minute $i/330] Awake at $(date -u)"
+          RESUME_FLAG=""
+          if [ "$RESUME_LAST" = "true" ]; then
+            RESUME_FLAG="-c"
+          fi
+
+          AUTH_ARGS=()
+          if [ -n "$TTYD_AUTH" ]; then
+            AUTH_ARGS=(-c "$TTYD_AUTH")
+          fi
+
+          # Start ttyd serving agy (or bash if you want a full shell)
+          nohup ttyd -W "${AUTH_ARGS[@]}" -p 7681 agy --dangerously-skip-permissions $RESUME_FLAG > /tmp/ttyd.log 2>&1 &
+          sleep 2
+
+          # Start Cloudflare Quick Tunnel
+          nohup cloudflared tunnel --url http://localhost:7681 > /tmp/cf.log 2>&1 &
+
+          TUNNEL_URL=""
+          for _ in $(seq 1 15); do
+            TUNNEL_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "=================================================================="
+          echo "1. LOCALHOST SERVER RUNNING AT: http://localhost:7681"
+          echo "2. PUBLIC BROWSER URL (Open on Phone/PC): ${TUNNEL_URL:-FAILED (see /tmp/cf.log)}"
+          echo "3. ANTIGRAVITY WEB APP: https://antigravity.google"
+          echo "=================================================================="
+
+          if [ -z "$TUNNEL_URL" ]; then
+            cat /tmp/cf.log
+          fi
+
+          if [ -n "$INITIAL_PROMPT" ]; then
+            agy --dangerously-skip-permissions -p "$INITIAL_PROMPT" || true
+          fi
+
+          # Run for 320m so the EXIT trap finishes Google Drive sync before the 330m job timeout
+          for i in $(seq 1 320); do
+            echo "[Minute $i/320] Awake at $(date -u)"
             if (( i % 10 == 0 )); then
               backup_now
             fi
