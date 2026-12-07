@@ -1,0 +1,7 @@
+.gemini/
+rclone.conf
+gcp-key.json
+*.lock
+node_modules/
+__pycache__/
+.env
