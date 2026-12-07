@@ -1,153 +1,167 @@
-name: Antigravity 330m Runner + Remote Control + Drive Sync
+name: Antigravity GUI Runner (self-hosted/local only)
 
 on:
   workflow_dispatch:
     inputs:
-      initial_prompt:
-        description: 'Optional first prompt (leave blank to just open web terminal)'
-        required: false
-        default: ''
-      resume_last:
-        description: 'Resume previous conversation from Drive? (true/false)'
+      app_choice:
+        description: "Launch app or ide?"
         required: true
-        default: 'true'
+        default: "app"
+        type: choice
+        options:
+          - app
+          - ide
+      screen_resolution:
+        description: "Xvfb resolution, e.g. 1920x1080x24"
+        required: false
+        default: "1920x1080x24"
+      backup_every_minutes:
+        description: "Backup interval"
+        required: false
+        default: "10"
 
 jobs:
-  run-antigravity:
-    runs-on: ubuntu-latest
+  run-antigravity-gui:
+    # Do not use GitHub-hosted ubuntu-latest for an interactive remote desktop.
+    runs-on: self-hosted
     timeout-minutes: 330
+
+    env:
+      APP_CHOICE: ${{ github.event.inputs.app_choice }}
+      RESOLUTION: ${{ github.event.inputs.screen_resolution }}
+      BACKUP_EVERY: ${{ github.event.inputs.backup_every_minutes }}
+      RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+      GEMINI_CONFIG_B64: ${{ secrets.GEMINI_CONFIG_B64 }}
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+      ANTIGRAVITY_INSTALLER_URL: ${{ vars.ANTIGRAVITY_INSTALLER_URL }}
+      ANTIGRAVITY_INSTALLER_SHA256: ${{ secrets.ANTIGRAVITY_INSTALLER_SHA256 }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Dependencies (Rclone, ttyd, Cloudflared, Antigravity CLI)
+      - name: Install dependencies and Antigravity
         run: |
-          sudo apt-get update -y && sudo apt-get install -y util-linux curl tar unzip
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -y
 
-          # 1. Install Rclone (official install script)
-          curl -fsSL https://rclone.org/install.sh | sudo bash
+          sudo apt-get install -y --no-install-recommends \
+            util-linux curl tar unzip ca-certificates \
+            xvfb x11vnc openbox novnc websockify dbus-x11 \
+            libnss3 libdrm2 libxkbcommon0 libgbm1 rclone
 
-          # 2. Install ttyd binary from GitHub Releases
-          curl -fsSL https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 -o /tmp/ttyd
-          sudo install -m 755 /tmp/ttyd /usr/local/bin/ttyd
-
-          # 3. Install cloudflared binary from GitHub Releases
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
-          sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared
-
-          # 4. Install Antigravity CLI (agy)
-          # NOTE: https://antigravity.google is an HTML webpage, not a bash script.
-          # Replace the line below with your actual agy binary download URL or npm/tarball install:
-          # curl -fsSL "<DIRECT_URL_TO_AGY_BINARY>" -o /tmp/agy && sudo install -m 755 /tmp/agy /usr/local/bin/agy
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Restore Account, Chat History & Project Files from Google Drive
-        env:
-          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
-          GEMINI_CONFIG_B64: ${{ secrets.GEMINI_CONFIG_B64 }}
-        run: |
-          mkdir -p ~/.config/rclone ~/.gemini
-
-          if [ -z "$RCLONE_CONFIG_B64" ]; then
-            echo "ERROR: RCLONE_CONFIG_B64 secret is missing!"
-            exit 1
-          fi
-
-          echo "$RCLONE_CONFIG_B64" | tr -d '\n\r ' | base64 -d > ~/.config/rclone/rclone.conf
-
-          if rclone lsf "gdrive:Antigravity_Backup/gemini_state" >/dev/null 2>&1; then
-            echo "[Sync] Restoring ~/.gemini from Google Drive..."
-            rclone sync "gdrive:Antigravity_Backup/gemini_state" "$HOME/.gemini" --transfers 8
-          elif [ -n "$GEMINI_CONFIG_B64" ]; then
-            echo "[Sync] Bootstrapping ~/.gemini from GitHub Secret..."
-            echo "$GEMINI_CONFIG_B64" | tr -d '\n\r ' | base64 -d | tar -xz -C "$HOME/.gemini"
-          else
-            echo "WARNING: No Google Drive state and no GEMINI_CONFIG_B64 secret found."
-          fi
-
-          if rclone lsf "gdrive:Antigravity_Backup/project_files" >/dev/null 2>&1; then
-            echo "[Sync] Restoring project files from Google Drive..."
-            rclone copy "gdrive:Antigravity_Backup/project_files" "$GITHUB_WORKSPACE" \
-              --exclude ".git/**" \
-              --exclude ".github/**" \
-              --transfers 8
-          fi
-
-      - name: Start Web Terminal, Cloudflare Tunnel & Keep Awake (320m)
-        env:
-          TTYD_AUTH: ${{ secrets.TTYD_AUTH }}
-          INITIAL_PROMPT: ${{ github.event.inputs.initial_prompt }}
-          RESUME_LAST: ${{ github.event.inputs.resume_last }}
-        run: |
-          export PATH="$HOME/.local/bin:$PATH"
-
-          backup_now() {
-            echo "[Sync] Saving account state, chat history & project files at $(date -u)..."
-            rclone sync "$HOME/.gemini" "gdrive:Antigravity_Backup/gemini_state" \
-              --exclude "*.lock" \
-              --transfers 8 || true
-            rclone sync "$GITHUB_WORKSPACE" "gdrive:Antigravity_Backup/project_files" \
-              --exclude ".git/**" \
-              --exclude ".github/**" \
-              --exclude "node_modules/**" \
-              --exclude "__pycache__/**" \
-              --transfers 8 || true
-            echo "[Sync] Backup complete."
+          install_first() {
+            local pkg
+            for pkg in "$@"; do
+              if apt-cache show "$pkg" >/dev/null 2>&1; then
+                sudo apt-get install -y --no-install-recommends "$pkg"
+                return 0
+              fi
+            done
+            return 1
           }
 
-          trap backup_now EXIT
+          install_first libatk-bridge2.0-0t64 libatk-bridge2.0-0 || true
+          install_first libasound2t64 libasound2 || true
 
-          # Verify agy is installed before starting ttyd
-          if ! command -v agy >/dev/null 2>&1; then
-            echo "ERROR: 'agy' binary not found in PATH. Add its download command in the Install step."
-            exit 1
+          test -n "${ANTIGRAVITY_INSTALLER_URL:-}" || { echo "Set vars.ANTIGRAVITY_INSTALLER_URL"; exit 1; }
+          test -n "${ANTIGRAVITY_INSTALLER_SHA256:-}" || { echo "Set secrets.ANTIGRAVITY_INSTALLER_SHA256"; exit 1; }
+
+          curl -fsSL "$ANTIGRAVITY_INSTALLER_URL" -o /tmp/antigravity-installer.sh
+          echo "${ANTIGRAVITY_INSTALLER_SHA256}  /tmp/antigravity-installer.sh" | sha256sum -c -
+          sudo -E bash /tmp/antigravity-installer.sh --all --no-nautilus
+
+          if [ "$APP_CHOICE" = "ide" ]; then
+            command -v antigravity-ide >/dev/null
+          else
+            command -v antigravity >/dev/null
           fi
 
-          RESUME_FLAG=""
-          if [ "$RESUME_LAST" = "true" ]; then
-            RESUME_FLAG="-c"
+      - name: Restore state from Drive
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/rclone" "$HOME/.gemini" "$HOME/.config/Antigravity"
+
+          test -n "${RCLONE_CONFIG_B64:-}" || { echo "Missing secrets.RCLONE_CONFIG_B64"; exit 1; }
+          printf '%s' "$RCLONE_CONFIG_B64" | tr -d '\n\r ' | base64 -d > "$HOME/.config/rclone/rclone.conf"
+          rclone lsd gdrive: >/dev/null
+
+          restore_dir() {
+            local remote="$1" dest="$2"
+            if rclone lsf "$remote" >/dev/null 2>&1; then
+              mkdir -p "$dest"
+              rclone copy "$remote" "$dest" --transfers 8
+            fi
+          }
+
+          restore_dir "gdrive:Antigravity_Backup/gui_config" "$HOME/.config/Antigravity"
+          restore_dir "gdrive:Antigravity_Backup/project_files" "$GITHUB_WORKSPACE"
+
+          if ! rclone lsf "gdrive:Antigravity_Backup/gemini_state" >/dev/null 2>&1 && \
+             [ -n "${GEMINI_CONFIG_B64:-}" ]; then
+            printf '%s' "$GEMINI_CONFIG_B64" | tr -d '\n\r ' | base64 -d | tar -xz -C "$HOME/.gemini"
+          else
+            restore_dir "gdrive:Antigravity_Backup/gemini_state" "$HOME/.gemini"
           fi
 
-          AUTH_ARGS=()
-          if [ -n "$TTYD_AUTH" ]; then
-            AUTH_ARGS=(-c "$TTYD_AUTH")
-          fi
+      - name: Start GUI and localhost-only noVNC
+        run: |
+          set -euo pipefail
+          export DISPLAY=:99
+          export PATH="$HOME/.local/bin:$PATH"
+          export BACKUP_EVERY="${BACKUP_EVERY:-10}"
 
-          # Start ttyd serving agy (or bash if you want a full shell)
-          nohup ttyd -W "${AUTH_ARGS[@]}" -p 7681 agy --dangerously-skip-permissions $RESUME_FLAG > /tmp/ttyd.log 2>&1 &
+          backup_now() {
+            echo "[Sync] Backup at $(date -u)"
+            rclone copy "$HOME/.gemini" "gdrive:Antigravity_Backup/gemini_state" \
+              --exclude "*.lock" --transfers 8 || true
+            rclone copy "$HOME/.config/Antigravity" "gdrive:Antigravity_Backup/gui_config" \
+              --exclude "*.lock" --exclude "Cache/**" --exclude "GPUCache/**" --transfers 8 || true
+            rclone copy "$GITHUB_WORKSPACE" "gdrive:Antigravity_Backup/project_files" \
+              --exclude ".git/**" --exclude ".github/**" \
+              --exclude "node_modules/**" --exclude "__pycache__/**" --transfers 8 || true
+          }
+          trap backup_now EXIT INT TERM
+
+          test -n "${VNC_PASSWORD:-}" || { echo "Set secrets.VNC_PASSWORD"; exit 1; }
+
+          Xvfb :99 -screen 0 "$RESOLUTION" -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
+          sleep 2
+          openbox >/tmp/openbox.log 2>&1 &
+          sleep 1
+
+          x11vnc -storepasswd "$VNC_PASSWORD" /tmp/vncpass
+          x11vnc -display :99 -localhost -forever -shared -rfbport 5900 -rfbauth /tmp/vncpass \
+            >/tmp/x11vnc.log 2>&1 &
+          sleep 1
+
+          # localhost only; reach it with: ssh -L 6080:localhost:6080 user@runner
+          websockify --web=/usr/share/novnc/ localhost:6080 localhost:5900 \
+            >/tmp/novnc.log 2>&1 &
           sleep 2
 
-          # Start Cloudflare Quick Tunnel
-          nohup cloudflared tunnel --url http://localhost:7681 > /tmp/cf.log 2>&1 &
+          if [ "$APP_CHOICE" = "ide" ]; then
+            BIN=antigravity-ide
+          else
+            BIN=antigravity
+          fi
+          command -v "$BIN" >/dev/null
 
-          TUNNEL_URL=""
-          for _ in $(seq 1 15); do
-            TUNNEL_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then
-              break
-            fi
-            sleep 1
-          done
+          app_args=()
+          [ -d "$GITHUB_WORKSPACE" ] && app_args+=("$GITHUB_WORKSPACE")
+          nohup "$BIN" "${app_args[@]}" >/tmp/antigravity-gui.log 2>&1 &
 
           echo "=================================================================="
-          echo "1. LOCALHOST SERVER RUNNING AT: http://localhost:7681"
-          echo "2. PUBLIC BROWSER URL (Open on Phone/PC): ${TUNNEL_URL:-FAILED (see /tmp/cf.log)}"
-          echo "3. ANTIGRAVITY WEB APP: https://antigravity.google"
+          echo "Open locally on the runner:"
+          echo "  http://localhost:6080/vnc.html?autoconnect=true&resize=scale"
+          echo "Open remotely:"
+          echo "  ssh -L 6080:localhost:6080 user@<runner-host>"
           echo "=================================================================="
 
-          if [ -z "$TUNNEL_URL" ]; then
-            cat /tmp/cf.log
-          fi
-
-          if [ -n "$INITIAL_PROMPT" ]; then
-            agy --dangerously-skip-permissions -p "$INITIAL_PROMPT" || true
-          fi
-
-          # Run for 320m so the EXIT trap finishes Google Drive sync before the 330m job timeout
           for i in $(seq 1 320); do
-            echo "[Minute $i/320] Awake at $(date -u)"
-            if (( i % 10 == 0 )); then
+            echo "[Minute $i/320] $(date -u)"
+            if (( i % BACKUP_EVERY == 0 )); then
               backup_now
             fi
             sleep 60
