@@ -1,0 +1,93 @@
+name: Antigravity 330m Runner + Google Drive Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: 'Task prompt for Google Antigravity'
+        required: true
+        default: 'Continue working on the current project and update task.md'
+      resume_last:
+        description: 'Resume previous conversation from Drive? (true/false)'
+        required: true
+        default: 'true'
+
+jobs:
+  run-antigravity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rclone & Google Antigravity CLI
+        run: |
+          curl -fsSL https://rclone.org | sudo bash
+          curl -fsSL https://antigravity.google | bash
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Restore Account, Chat History & Project Files from Google Drive
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          GEMINI_CONFIG_B64: ${{ secrets.GEMINI_CONFIG_B64 }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          mkdir -p ~/.config/rclone ~/.gemini
+          echo "$RCLONE_CONFIG_B64" | base64 -d > ~/.config/rclone/rclone.conf
+
+          if [ -n "$GCP_SA_KEY" ]; then
+            echo "$GCP_SA_KEY" > /tmp/gcp-key.json
+            echo "GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-key.json" >> $GITHUB_ENV
+            echo "AGY_ADC_AUTH=true" >> $GITHUB_ENV
+          fi
+
+          # Restore account session, settings, MCP config & chat history
+          if rclone lsf "gdrive:Antigravity_Backup/gemini_state" >/dev/null 2>&1; then
+            echo "Restoring ~/.gemini from Google Drive..."
+            rclone sync "gdrive:Antigravity_Backup/gemini_state" "$HOME/.gemini" --transfers 8
+          elif [ -n "$GEMINI_CONFIG_B64" ]; then
+            echo "Bootstrapping ~/.gemini from GitHub Secret..."
+            echo "$GEMINI_CONFIG_B64" | base64 -d | tar -xz -C "$HOME/.gemini"
+          fi
+
+          # Restore project files from Google Drive
+          if rclone lsf "gdrive:Antigravity_Backup/project_files" >/dev/null 2>&1; then
+            echo "Restoring project files from Google Drive..."
+            rclone copy "gdrive:Antigravity_Backup/project_files" "$GITHUB_WORKSPACE" \
+              --exclude ".git/**" \
+              --exclude ".github/**" \
+              --transfers 8
+          fi
+
+      - name: Run Antigravity & Keep Awake for 330 Minutes
+        run: |
+          backup_now() {
+            echo "[Sync] Backing up account state, chat history & project files at $(date -u)..."
+            rclone sync "$HOME/.gemini" "gdrive:Antigravity_Backup/gemini_state" \
+              --exclude "*.lock" \
+              --transfers 8
+            rclone sync "$GITHUB_WORKSPACE" "gdrive:Antigravity_Backup/project_files" \
+              --exclude ".git/**" \
+              --exclude "node_modules/**" \
+              --exclude "__pycache__/**" \
+              --transfers 8
+            echo "[Sync] Done."
+          }
+
+          trap backup_now EXIT
+
+          if [ "${{ github.event.inputs.resume_last }}" = "true" ]; then
+            agy --dangerously-skip-permissions -c -p "${{ github.event.inputs.prompt }}" || true
+          else
+            agy --dangerously-skip-permissions -p "${{ github.event.inputs.prompt }}" || true
+          fi
+
+          echo "Staying awake for 330 minutes (auto-saving to Google Drive every 10 min)..."
+          for i in $(seq 1 330); do
+            echo "[Minute $i/330] Awake at $(date -u)"
+            if (( i % 10 == 0 )); then
+              backup_now
+            fi
+            sleep 60
+          done
