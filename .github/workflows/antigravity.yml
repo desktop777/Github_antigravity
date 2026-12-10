@@ -22,8 +22,9 @@ env:
   APP_PORT: "8080"
   APP_START_COMMAND: ""             # custom mode only
 
-  # Optional: your configured Cloudflare Tunnel public URL (for display in logs)
-  TUNNEL_URL: ""
+  # Optional: your static ngrok domain (e.g. "my-name.ngrok-free.dev").
+  # Leave blank to let ngrok automatically use your account's assigned dev domain.
+  NGROK_DOMAIN: ""
 
   # The app runs with HOME set to this folder, so EVERYTHING it writes
   # (~/.gemini chats/plans, ~/.config/Antigravity*, ~/.antigravity-ide, logins,
@@ -54,6 +55,7 @@ jobs:
       - name: Setup Dependencies
         env:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
           echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
@@ -71,6 +73,11 @@ jobs:
             fi
           fi
 
+          if [ -z "${NGROK_AUTHTOKEN:-}" ]; then
+            echo "::error title=Missing secret::Add a repository secret NGROK_AUTHTOKEN."
+            exit 1
+          fi
+
           if command -v rclone >/dev/null 2>&1; then
             echo "rclone already installed"
           else
@@ -78,14 +85,35 @@ jobs:
               || { sudo apt-get update -y && sudo apt-get install -y rclone; }
           fi
 
-          if command -v cloudflared >/dev/null 2>&1; then
-            echo "cloudflared already installed"
+          if command -v ngrok >/dev/null 2>&1; then
+            echo "ngrok already installed"
           else
             arch="$(dpkg --print-architecture)"
-            curl -fsSL -o "$RUNNER_TEMP/cloudflared.deb" \
-              "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}.deb"
-            sudo dpkg -i "$RUNNER_TEMP/cloudflared.deb"
+            case "$arch" in
+              amd64|arm64) ;;
+              *) echo "::error title=Unsupported arch::Unsupported architecture '$arch' for ngrok."; exit 1 ;;
+            esac
+            # Official host first, the older (also official) host as a fallback.
+            ok=0
+            for host in https://bin.ngrok.com https://bin.equinox.io; do
+              if curl -fsSL --retry 3 --retry-delay 3 -o "$RUNNER_TEMP/ngrok.tgz" \
+                   "$host/c/bNyj1mQVY4c/ngrok-v3-stable-linux-${arch}.tgz" \
+                 && tar -tzf "$RUNNER_TEMP/ngrok.tgz" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              echo "::warning title=ngrok download::$host did not work, trying the next mirror."
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error title=ngrok download failed::Could not download ngrok from bin.ngrok.com or bin.equinox.io."
+              exit 1
+            fi
+            sudo tar -xzf "$RUNNER_TEMP/ngrok.tgz" -C /usr/local/bin ngrok
+            sudo chmod +x /usr/local/bin/ngrok
+            rm -f "$RUNNER_TEMP/ngrok.tgz"
           fi
+
+          ngrok config add-authtoken "$NGROK_AUTHTOKEN"
 
           if [ "$APP_MODE" = "gui" ]; then
             need=0
@@ -137,7 +165,7 @@ jobs:
           fi
 
           rclone version
-          cloudflared --version
+          ngrok version
 
       # ------------------------------------------------------------------
       # Downloads the official Antigravity IDE tarball (not stored on Drive).
@@ -264,7 +292,7 @@ jobs:
       - name: Launch Service & Tunnel
         env:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
           export LOG_DIR="$RUNNER_TEMP/logs"   # exported: the helper scripts below read it
           mkdir -p "$LOG_DIR"
@@ -287,64 +315,77 @@ jobs:
           done
           EOF
 
-          # Starts a named cloudflared tunnel using CLOUDFLARE_TUNNEL_TOKEN.
-          # Public hostname routing to http://localhost:${APP_PORT} is configured in Cloudflare.
+          # Starts an ngrok tunnel on APP_PORT and reads its public URL from ngrok's local API.
           cat > "$RUNNER_TEMP/tunnel.sh" <<'EOF'
           #!/usr/bin/env bash
           LOG_DIR="${LOG_DIR:-$RUNNER_TEMP/logs}"
           mkdir -p "$LOG_DIR"
 
-          if [ -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
-            echo "::error title=Missing secret::Add repository secret CLOUDFLARE_TUNNEL_TOKEN."
+          if [ -z "${NGROK_AUTHTOKEN:-}" ]; then
+            echo "::error title=Missing secret::Add repository secret NGROK_AUTHTOKEN."
             exit 1
           fi
 
-          connected=0
+          ngrok config add-authtoken "$NGROK_AUTHTOKEN" >/dev/null 2>&1
+
+          ngrok_args=("http" "${APP_PORT}" "--log=stdout")
+          if [ -n "${NGROK_DOMAIN:-}" ]; then
+            clean_domain="${NGROK_DOMAIN#https://}"
+            clean_domain="${clean_domain#http://}"
+            clean_domain="${clean_domain%/}"
+            ngrok_args+=("--domain" "$clean_domain")
+          fi
+
+          URL=""
           for attempt in 1 2 3; do
-            : > "$LOG_DIR/cloudflared.log"
-            nohup cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" \
-              > "$LOG_DIR/cloudflared.log" 2>&1 < /dev/null &
+            : > "$LOG_DIR/ngrok.log"
+            nohup ngrok "${ngrok_args[@]}" \
+              > "$LOG_DIR/ngrok.log" 2>&1 < /dev/null &
             pid=$!
             echo "$pid" > "$RUNNER_TEMP/tunnel.pid"
 
             for _ in $(seq 1 30); do
-              if grep -q 'Registered tunnel connection' "$LOG_DIR/cloudflared.log"; then
-                connected=1
-                break
-              fi
-              if ! kill -0 "$pid" 2>/dev/null; then
-                break
-              fi
+              URL="$(python3 -c '
+          import json, urllib.request
+          try:
+              data = json.loads(urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=2).read().decode())
+              for t in data.get("tunnels", []):
+                  u = t.get("public_url", "")
+                  if u.startswith("https://"):
+                      print(u)
+                      break
+          except Exception:
+              pass
+          ' 2>/dev/null || true)"
+              if [ -n "$URL" ]; then break; fi
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
               sleep 1
             done
 
-            if [ "$connected" -eq 1 ]; then
-              break
-            fi
+            if [ -n "$URL" ]; then break; fi
 
-            echo "Tunnel attempt $attempt failed. cloudflared log:"
-            tail -n 20 "$LOG_DIR/cloudflared.log" || true
+            echo "Tunnel attempt $attempt failed. ngrok log:"
+            tail -n 20 "$LOG_DIR/ngrok.log" || true
             kill "$pid" 2>/dev/null || true
             sleep 5
           done
 
-          if [ "$connected" -ne 1 ]; then
-            echo "::error title=Tunnel failed::Could not connect named Cloudflare tunnel after 3 attempts."
+          if [ -z "$URL" ]; then
+            echo "::error title=Tunnel failed::Could not obtain an ngrok URL after 3 attempts."
             exit 1
           fi
 
-          display_url="${TUNNEL_URL:-<configured Cloudflare tunnel hostname>}"
-          printf '%s\n' "$display_url" > "$RUNNER_TEMP/tunnel.url"
+          printf '%s\n' "$URL" > "$RUNNER_TEMP/tunnel.url"
           echo ""
           echo "=========================================================="
-          echo "  TUNNEL:  $display_url"
+          echo "  TUNNEL URL:  $URL"
           echo "=========================================================="
           echo ""
-          echo "::notice title=Tunnel status::Connected ($display_url)"
+          echo "::notice title=Tunnel URL::$URL"
           {
             echo "### Tunnel is live"
             echo ""
-            echo "$display_url"
+            echo "$URL"
           } >> "$GITHUB_STEP_SUMMARY"
           EOF
 
@@ -356,8 +397,8 @@ jobs:
             exit 0
           fi
           url="$(cat "$RUNNER_TEMP/tunnel.url" 2>/dev/null || true)"
-          if [ -z "$url" ] || [[ "$url" == "<"* ]]; then
-            echo "::warning title=Worker registration::no tunnel URL configured"
+          if [ -z "$url" ]; then
+            echo "::warning title=Worker registration::no tunnel URL yet"
             exit 0
           fi
           if curl -fsS --retry 3 --retry-delay 3 -X POST "${WORKER_URL%/}/__register" \
@@ -409,7 +450,9 @@ jobs:
             printf '{\n  "password-store": "basic"\n}\n' > "$ARGV"
           fi
 
-          # Applied to the app only (rclone and cloudflared keep the real HOME).
+          # Applied to the app only (rclone and ngrok keep the real HOME).
+          # PORT is NOT set here: in gui mode port 8080 belongs to noVNC, and a PORT
+          # variable would make dev servers started inside the IDE collide with it.
           APP_ENV=(
             "HOME=$APP_HOME"
             "XDG_CONFIG_HOME=$APP_HOME/.config"
@@ -417,7 +460,6 @@ jobs:
             "XDG_STATE_HOME=$APP_HOME/.local/state"
             "XDG_CACHE_HOME=$APP_HOME/.cache"
             "AGY_ACP_FORCE_FILE_STORAGE=1"
-            "PORT=$APP_PORT"
           )
           echo "App HOME: $APP_HOME"
 
@@ -495,7 +537,12 @@ jobs:
             NOVNC_WEB="$RUNNER_TEMP/novnc-web"
             rm -rf "$NOVNC_WEB"
             mkdir -p "$NOVNC_WEB"
-            cp -a /usr/share/novnc/. "$NOVNC_WEB/"
+            # -L copies real files instead of symlinks. The noVNC package ships
+            # index.html as a symlink to vnc.html; with a plain copy the redirect page
+            # written below would be written THROUGH that link and overwrite vnc.html.
+            cp -rL /usr/share/novnc/. "$NOVNC_WEB/" \
+              || echo "::warning title=noVNC copy::some noVNC files could not be copied."
+            rm -f "$NOVNC_WEB/index.html"
             cat > "$NOVNC_WEB/index.html" <<'EOF'
           <!doctype html>
           <meta charset="utf-8">
@@ -503,10 +550,11 @@ jobs:
           <meta http-equiv="refresh" content="0; url=vnc.html?autoconnect=true&amp;resize=scale&amp;reconnect=true">
           EOF
             nohup bash "$RUNNER_TEMP/respawn.sh" app websockify --web "$NOVNC_WEB" --heartbeat 30 \
-              "$APP_PORT" localhost:5900 > "$LOG_DIR/app.log" 2>&1 < /dev/null &
+              "$APP_PORT" 127.0.0.1:5900 > "$LOG_DIR/app.log" 2>&1 < /dev/null &
             APP_PID=$!
           else
             # ================= custom: run your own app on port 8080 =================
+            APP_ENV+=("PORT=$APP_PORT")
             cd workspace
             if [ -n "${APP_START_COMMAND:-}" ]; then
               echo "Starting app: $APP_START_COMMAND"
@@ -555,11 +603,11 @@ jobs:
           fi
           echo "App is answering on http://localhost:${APP_PORT}"
 
-          # ---- named cloudflared tunnel (background) ----
+          # ---- ngrok tunnel (background) ----
           bash "$RUNNER_TEMP/tunnel.sh"
           echo "TUNNEL_URL=$(cat "$RUNNER_TEMP/tunnel.url")" >> "$GITHUB_ENV"
           if [ "$APP_MODE" = "gui" ]; then
-            echo "Open your configured tunnel URL and enter your VNC_PASSWORD to see the Antigravity desktop."
+            echo "Open the URL above and enter your VNC_PASSWORD to see the Antigravity desktop."
           fi
 
       # ------------------------------------------------------------------
@@ -592,7 +640,6 @@ jobs:
             if [ "$remaining" -lt "$nap" ]; then nap="$remaining"; fi
             sleep "$nap"
 
-            # bug fix: do not start a fresh sync after the deadline
             remaining=$(( deadline - $(date +%s) ))
             if [ "$remaining" -le 0 ]; then break; fi
 
@@ -615,12 +662,12 @@ jobs:
       # restarts the tunnel if it ever drops.
       - name: Keep Alive
         env:
-          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
         run: |
           pid="$(cat "$RUNNER_TEMP/autosave.pid")"
-          echo "Service is up. Tunnel: $(cat "$RUNNER_TEMP/tunnel.url")"
+          echo "Service is up. Tunnel URL: $(cat "$RUNNER_TEMP/tunnel.url")"
 
           n=0
           while kill -0 "$pid" 2>/dev/null; do
@@ -629,7 +676,7 @@ jobs:
 
             tpid="$(cat "$RUNNER_TEMP/tunnel.pid" 2>/dev/null || true)"
             if [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; then
-              echo "::warning title=Tunnel stopped::cloudflared exited - restarting named tunnel."
+              echo "::warning title=Tunnel stopped::ngrok exited - restarting tunnel."
               if bash "$RUNNER_TEMP/tunnel.sh"; then
                 bash "$RUNNER_TEMP/register.sh"
               fi
