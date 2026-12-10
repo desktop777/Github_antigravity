@@ -22,6 +22,9 @@ env:
   APP_PORT: "8080"
   APP_START_COMMAND: ""             # custom mode only
 
+  # Optional: your configured Cloudflare Tunnel public URL (for display in logs)
+  TUNNEL_URL: ""
+
   # The app runs with HOME set to this folder, so EVERYTHING it writes
   # (~/.gemini chats/plans, ~/.config/Antigravity*, ~/.antigravity-ide, logins,
   # extensions, browser profile) lands inside ./workspace and is backed up.
@@ -39,7 +42,7 @@ env:
   SERVER_WAIT_SECONDS: "120"
   WATCHDOG_INTERVAL_SECONDS: "30"
   SYNC_INTERVAL_SECONDS: "900"      # 15 minutes
-  MAX_RUNTIME_SECONDS: "19500"      # 325 minutes, measured from job start
+  MAX_RUNTIME_SECONDS: "18000"      # 300 minutes from job start; leaves final-backup room inside 330
 
 jobs:
   antigravity:
@@ -232,12 +235,15 @@ jobs:
             exit 1
           fi
 
-          # Shared sync rules (used by restore, auto-save and final backup).
-          # Only things that cannot work on another machine are skipped:
-          # Electron/Chromium instance locks and sockets. Everything else is saved.
+          # Skip ephemeral sockets/locks and large cache folders so Drive syncs stay fast.
           cat > "$RUNNER_TEMP/rclone-filter.txt" <<'EOF'
           - Singleton*
           - *.sock
+          - .home/.cache/**
+          - .home/.config/**/Cache/**
+          - .home/.config/**/Code Cache/**
+          - .home/.config/**/GPUCache/**
+          - .home/.config/**/Crashpad/**
           EOF
 
           mkdir -p workspace
@@ -258,6 +264,7 @@ jobs:
       - name: Launch Service & Tunnel
         env:
           VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
         run: |
           export LOG_DIR="$RUNNER_TEMP/logs"   # exported: the helper scripts below read it
           mkdir -p "$LOG_DIR"
@@ -280,28 +287,40 @@ jobs:
           done
           EOF
 
-          # Starts a cloudflared quick tunnel and prints its URL. Used at start-up
-          # and again by the watchdog if the tunnel ever dies.
+          # Starts a named cloudflared tunnel using CLOUDFLARE_TUNNEL_TOKEN.
+          # Public hostname routing to http://localhost:${APP_PORT} is configured in Cloudflare.
           cat > "$RUNNER_TEMP/tunnel.sh" <<'EOF'
           #!/usr/bin/env bash
           LOG_DIR="${LOG_DIR:-$RUNNER_TEMP/logs}"
           mkdir -p "$LOG_DIR"
-          URL=""
+
+          if [ -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
+            echo "::error title=Missing secret::Add repository secret CLOUDFLARE_TUNNEL_TOKEN."
+            exit 1
+          fi
+
+          connected=0
           for attempt in 1 2 3; do
             : > "$LOG_DIR/cloudflared.log"
-            nohup cloudflared tunnel --no-autoupdate --url "http://localhost:${APP_PORT}" \
+            nohup cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" \
               > "$LOG_DIR/cloudflared.log" 2>&1 < /dev/null &
             pid=$!
             echo "$pid" > "$RUNNER_TEMP/tunnel.pid"
 
-            for _ in $(seq 1 60); do
-              URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" \
-                | grep -v '^https://api\.' | head -n 1 || true)"
-              if [ -n "$URL" ]; then break; fi
-              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            for _ in $(seq 1 30); do
+              if grep -q 'Registered tunnel connection' "$LOG_DIR/cloudflared.log"; then
+                connected=1
+                break
+              fi
+              if ! kill -0 "$pid" 2>/dev/null; then
+                break
+              fi
               sleep 1
             done
-            if [ -n "$URL" ]; then break; fi
+
+            if [ "$connected" -eq 1 ]; then
+              break
+            fi
 
             echo "Tunnel attempt $attempt failed. cloudflared log:"
             tail -n 20 "$LOG_DIR/cloudflared.log" || true
@@ -309,28 +328,23 @@ jobs:
             sleep 5
           done
 
-          if [ -z "$URL" ]; then
-            echo "::error title=Tunnel failed::Could not obtain a trycloudflare.com URL after 3 attempts."
+          if [ "$connected" -ne 1 ]; then
+            echo "::error title=Tunnel failed::Could not connect named Cloudflare tunnel after 3 attempts."
             exit 1
           fi
 
-          # Give the tunnel a moment to finish registering (not fatal if it is slow).
-          for _ in $(seq 1 30); do
-            if grep -q 'Registered tunnel connection' "$LOG_DIR/cloudflared.log"; then break; fi
-            sleep 1
-          done
-
-          echo "$URL" > "$RUNNER_TEMP/tunnel.url"
+          display_url="${TUNNEL_URL:-<configured Cloudflare tunnel hostname>}"
+          printf '%s\n' "$display_url" > "$RUNNER_TEMP/tunnel.url"
           echo ""
           echo "=========================================================="
-          echo "  TUNNEL URL:  $URL"
+          echo "  TUNNEL:  $display_url"
           echo "=========================================================="
           echo ""
-          echo "::notice title=Tunnel URL::$URL"
+          echo "::notice title=Tunnel status::Connected ($display_url)"
           {
             echo "### Tunnel is live"
             echo ""
-            echo "$URL"
+            echo "$display_url"
           } >> "$GITHUB_STEP_SUMMARY"
           EOF
 
@@ -342,8 +356,8 @@ jobs:
             exit 0
           fi
           url="$(cat "$RUNNER_TEMP/tunnel.url" 2>/dev/null || true)"
-          if [ -z "$url" ]; then
-            echo "::warning title=Worker registration::no tunnel URL yet"
+          if [ -z "$url" ] || [[ "$url" == "<"* ]]; then
+            echo "::warning title=Worker registration::no tunnel URL configured"
             exit 0
           fi
           if curl -fsS --retry 3 --retry-delay 3 -X POST "${WORKER_URL%/}/__register" \
@@ -541,15 +555,15 @@ jobs:
           fi
           echo "App is answering on http://localhost:${APP_PORT}"
 
-          # ---- cloudflared quick tunnel (background) ----
+          # ---- named cloudflared tunnel (background) ----
           bash "$RUNNER_TEMP/tunnel.sh"
           echo "TUNNEL_URL=$(cat "$RUNNER_TEMP/tunnel.url")" >> "$GITHUB_ENV"
           if [ "$APP_MODE" = "gui" ]; then
-            echo "Open the URL above and enter your VNC_PASSWORD to see the Antigravity desktop."
+            echo "Open your configured tunnel URL and enter your VNC_PASSWORD to see the Antigravity desktop."
           fi
 
       # ------------------------------------------------------------------
-      # Optional: publishes the changing tunnel URL to the Cloudflare Worker in
+      # Optional: publishes the tunnel URL to the Cloudflare Worker in
       # ./worker so you get one stable address. Skipped when secrets are unset.
       - name: Register URL with Cloudflare Worker (optional)
         env:
@@ -573,9 +587,14 @@ jobs:
           while true; do
             remaining=$(( deadline - $(date +%s) ))
             if [ "$remaining" -le 0 ]; then break; fi
+
             nap="$SYNC_INTERVAL_SECONDS"
             if [ "$remaining" -lt "$nap" ]; then nap="$remaining"; fi
             sleep "$nap"
+
+            # bug fix: do not start a fresh sync after the deadline
+            remaining=$(( deadline - $(date +%s) ))
+            if [ "$remaining" -le 0 ]; then break; fi
 
             log "Syncing ./workspace -> gdrive:antigravity-workspace"
             rclone sync ./workspace gdrive:antigravity-workspace \
@@ -596,11 +615,12 @@ jobs:
       # restarts the tunnel if it ever drops.
       - name: Keep Alive
         env:
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
         run: |
           pid="$(cat "$RUNNER_TEMP/autosave.pid")"
-          echo "Service is up. Tunnel URL: $(cat "$RUNNER_TEMP/tunnel.url")"
+          echo "Service is up. Tunnel: $(cat "$RUNNER_TEMP/tunnel.url")"
 
           n=0
           while kill -0 "$pid" 2>/dev/null; do
@@ -609,7 +629,7 @@ jobs:
 
             tpid="$(cat "$RUNNER_TEMP/tunnel.pid" 2>/dev/null || true)"
             if [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; then
-              echo "::warning title=Tunnel stopped::cloudflared exited - starting a new tunnel (the URL changes)."
+              echo "::warning title=Tunnel stopped::cloudflared exited - restarting named tunnel."
               if bash "$RUNNER_TEMP/tunnel.sh"; then
                 bash "$RUNNER_TEMP/register.sh"
               fi
