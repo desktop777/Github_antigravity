@@ -20,11 +20,11 @@ env:
   # custom = run your own app on port 8080 (APP_START_COMMAND or workspace/start.sh)
   APP_MODE: "gui"
   APP_PORT: "8080"
-  APP_START_COMMAND: ""             # custom mode only
+  APP_START_COMMAND: ""   # custom mode only
 
   # Optional: your static ngrok domain (e.g. "my-name.ngrok-free.dev").
   # Leave blank to let ngrok automatically use your account's assigned dev domain.
-  NGROK_DOMAIN: ""
+  NGROK_DOMAIN: "safehouse-used-unroll.ngrok-free.dev"
 
   # The app runs with HOME set to this folder, so EVERYTHING it writes
   # (~/.gemini chats/plans, ~/.config/Antigravity*, ~/.antigravity-ide, logins,
