@@ -1,168 +1,694 @@
-name: Antigravity GUI Runner (self-hosted/local only)
+name: Antigravity
 
 on:
   workflow_dispatch:
-    inputs:
-      app_choice:
-        description: "Launch app or ide?"
-        required: true
-        default: "app"
-        type: choice
-        options:
-          - app
-          - ide
-      screen_resolution:
-        description: "Xvfb resolution, e.g. 1920x1080x24"
-        required: false
-        default: "1920x1080x24"
-      backup_every_minutes:
-        description: "Backup interval"
-        required: false
-        default: "10"
+
+permissions:
+  contents: read
+
+# Never run two copies at once: both would sync the same Drive folder.
+concurrency:
+  group: antigravity
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # gui    = Antigravity IDE desktop shown in your browser (noVNC on port 8080)
+  # custom = run your own app on port 8080 (APP_START_COMMAND or workspace/start.sh)
+  APP_MODE: "gui"
+  APP_PORT: "8080"
+  APP_START_COMMAND: ""             # custom mode only
+
+  # The app runs with HOME set to this folder, so EVERYTHING it writes
+  # (~/.gemini chats/plans, ~/.config/Antigravity*, ~/.antigravity-ide, logins,
+  # extensions, browser profile) lands inside ./workspace and is backed up.
+  APP_HOME_DIR: "workspace/.home"
+
+  # --- GUI settings ---
+  DISPLAY_NUM: ":99"
+  SCREEN_SIZE: "1600x900x24"
+  IDE_INSTALL_DIR: "/opt/antigravity-ide"
+  IDE_BINARY: "antigravity-ide"
+  IDE_TARBALL_URL: ""               # optional: force a specific official tarball URL
+  MIN_TARBALL_BYTES: "50000000"     # sanity check for the download
+
+  # --- timing ---
+  SERVER_WAIT_SECONDS: "120"
+  WATCHDOG_INTERVAL_SECONDS: "30"
+  SYNC_INTERVAL_SECONDS: "900"      # 15 minutes
+  MAX_RUNTIME_SECONDS: "19500"      # 325 minutes, measured from job start
 
 jobs:
-  run-antigravity-gui:
-    # Do not use GitHub-hosted ubuntu-latest for an interactive remote desktop.
-    runs-on: self-hosted
+  antigravity:
+    name: Antigravity workspace
+    runs-on: ubuntu-latest
     timeout-minutes: 330
-
-    env:
-      APP_CHOICE: ${{ github.event.inputs.app_choice }}
-      RESOLUTION: ${{ github.event.inputs.screen_resolution }}
-      BACKUP_EVERY: ${{ github.event.inputs.backup_every_minutes }}
-      RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
-      GEMINI_CONFIG_B64: ${{ secrets.GEMINI_CONFIG_B64 }}
-      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-      ANTIGRAVITY_INSTALLER_URL: ${{ vars.ANTIGRAVITY_INSTALLER_URL }}
-      ANTIGRAVITY_INSTALLER_SHA256: ${{ secrets.ANTIGRAVITY_INSTALLER_SHA256 }}
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install dependencies and Antigravity
+      # ------------------------------------------------------------------
+      - name: Setup Dependencies
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
         run: |
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          sudo apt-get update -y
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
-          sudo apt-get install -y --no-install-recommends \
-            util-linux curl tar unzip ca-certificates \
-            xvfb x11vnc openbox novnc websockify dbus-x11 \
-            libnss3 libdrm2 libxkbcommon0 libgbm1 rclone
+          case "$APP_MODE" in
+            gui|custom) ;;
+            *) echo "::error title=Bad APP_MODE::APP_MODE must be 'gui' or 'custom' (got '$APP_MODE')."; exit 1 ;;
+          esac
 
-          install_first() {
-            local pkg
-            for pkg in "$@"; do
-              if apt-cache show "$pkg" >/dev/null 2>&1; then
-                sudo apt-get install -y --no-install-recommends "$pkg"
-                return 0
+          # Fail fast, before anything is installed: the tunnel URL is public, so the
+          # desktop must never be exposed without a password.
+          if [ "$APP_MODE" = "gui" ]; then
+            if [ "${#VNC_PASSWORD}" -lt 8 ]; then
+              echo "::error title=Missing secret::Add a repository secret VNC_PASSWORD (at least 8 characters). It protects your desktop."
+              exit 1
+            fi
+          fi
+
+          if command -v rclone >/dev/null 2>&1; then
+            echo "rclone already installed"
+          else
+            curl -fsSL https://rclone.org/install.sh | sudo bash \
+              || { sudo apt-get update -y && sudo apt-get install -y rclone; }
+          fi
+
+          if command -v cloudflared >/dev/null 2>&1; then
+            echo "cloudflared already installed"
+          else
+            arch="$(dpkg --print-architecture)"
+            curl -fsSL -o "$RUNNER_TEMP/cloudflared.deb" \
+              "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}.deb"
+            sudo dpkg -i "$RUNNER_TEMP/cloudflared.deb"
+          fi
+
+          if [ "$APP_MODE" = "gui" ]; then
+            need=0
+            for b in Xvfb x11vnc openbox websockify; do
+              if ! command -v "$b" >/dev/null 2>&1; then need=1; fi
+            done
+            if [ ! -d /usr/share/novnc ]; then need=1; fi
+
+            if [ "$need" -eq 1 ]; then
+              sudo apt-get update -y
+              sudo apt-get install -y --no-install-recommends \
+                xvfb x11vnc openbox novnc websockify xdg-utils ca-certificates fonts-dejavu-core
+
+              # Libraries the Electron-based IDE needs. Package names differ between
+              # Ubuntu releases, so try alternatives and never fail on a single one.
+              install_any() {
+                local p
+                for p in "$@"; do
+                  if apt-cache show "$p" >/dev/null 2>&1 \
+                     && sudo apt-get install -y --no-install-recommends "$p" >/dev/null 2>&1; then
+                    return 0
+                  fi
+                done
+                echo "::warning title=Package missing::could not install any of: $*"
+              }
+              install_any libgtk-3-0t64 libgtk-3-0
+              install_any libasound2t64 libasound2
+              install_any libatk-bridge2.0-0t64 libatk-bridge2.0-0
+              install_any libatk1.0-0t64 libatk1.0-0
+              install_any libcups2t64 libcups2
+              install_any libnss3
+              install_any libgbm1
+              install_any libxss1
+              install_any libxkbfile1
+              install_any libsecret-1-0
+              install_any libnotify4
+              install_any libdrm2
+              install_any libxdamage1
+              install_any libxrandr2
+              install_any libxcomposite1
+              install_any libxfixes3
+              install_any libpango-1.0-0
+              install_any libcairo2
+              install_any libxtst6
+              install_any libx11-xcb1
+            else
+              echo "GUI packages already installed"
+            fi
+          fi
+
+          rclone version
+          cloudflared --version
+
+      # ------------------------------------------------------------------
+      # Downloads the official Antigravity IDE tarball (not stored on Drive).
+      - name: Install Antigravity IDE
+        run: |
+          if [ "$APP_MODE" != "gui" ]; then
+            echo "APP_MODE=$APP_MODE - skipping IDE install."
+            exit 0
+          fi
+
+          work="$RUNNER_TEMP/ide-download"
+          rm -rf "$work"
+          mkdir -p "$work/x"
+
+          candidates=()
+          if [ -n "${IDE_TARBALL_URL:-}" ]; then
+            candidates+=("$IDE_TARBALL_URL")
+          else
+            base="https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable"
+            if curl -fsSL --max-time 30 --retry 2 -o "$work/releases.json" \
+                 "https://antigravity-ide-auto-updater-974169037036.us-central1.run.app/releases"; then
+              latest="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))[0]; print("%s-%s" % (r["version"], r["execution_id"]))' "$work/releases.json" 2>/dev/null || true)"
+              if [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+                candidates+=("$base/$latest/linux-x64/Antigravity%20IDE.tar.gz")
+              else
+                echo "::warning title=Version lookup::could not read the latest version, using the fallback build."
               fi
+            else
+              echo "::warning title=Version lookup::releases API unreachable, using the fallback build."
+            fi
+            candidates+=("$base/2.5.5-4923483625488384/linux-x64/Antigravity%20IDE.tar.gz")
+          fi
+
+          ok=0
+          for url in "${candidates[@]}"; do
+            echo "Downloading $url"
+            rm -f "$work/ide.tar.gz"
+            if curl -fL --retry 3 --retry-delay 3 --connect-timeout 20 -o "$work/ide.tar.gz" "$url"; then
+              size="$(stat -c%s "$work/ide.tar.gz")"
+              if [ "$size" -ge "$MIN_TARBALL_BYTES" ] && tar -tzf "$work/ide.tar.gz" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              echo "::warning title=Bad download::$url gave an invalid archive ($size bytes)."
+            fi
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error title=IDE download failed::Could not download Antigravity IDE. Set IDE_TARBALL_URL to a current linux-x64 tarball from https://antigravity.google/download."
+            exit 1
+          fi
+
+          tar -xzf "$work/ide.tar.gz" -C "$work/x"
+          # The binary sits in the archive's top folder; pick the shallowest match.
+          src="$(find "$work/x" -maxdepth 3 -type f -name "$IDE_BINARY" -printf '%d %h\n' | sort -n | head -n 1 | cut -d' ' -f2- || true)"
+          if [ -z "$src" ]; then
+            echo "::error title=Unexpected archive::'$IDE_BINARY' was not found inside the tarball."
+            ls -R "$work/x" | head -n 40 || true
+            exit 1
+          fi
+
+          SUDO=""
+          if ! mkdir -p "$IDE_INSTALL_DIR" 2>/dev/null; then
+            SUDO="sudo"
+            $SUDO mkdir -p "$IDE_INSTALL_DIR"
+          fi
+          $SUDO cp -a "$src/." "$IDE_INSTALL_DIR/"
+          $SUDO chmod +x "$IDE_INSTALL_DIR/$IDE_BINARY"
+          rm -rf "$work"
+
+          echo "IDE_BIN=$IDE_INSTALL_DIR/$IDE_BINARY" >> "$GITHUB_ENV"
+          echo "Installed Antigravity IDE at $IDE_INSTALL_DIR"
+
+      # ------------------------------------------------------------------
+      - name: Configure Google Drive
+        env:
+          RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
+        run: |
+          if [ -z "${RCLONE_CONF_BASE64:-}" ]; then
+            echo "::error title=Missing secret::Repository secret RCLONE_CONF_BASE64 is empty or not set."
+            exit 1
+          fi
+
+          mkdir -p ~/.config/rclone
+          printf '%s' "$RCLONE_CONF_BASE64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+          if [ ! -s ~/.config/rclone/rclone.conf ]; then
+            echo "::error title=Bad secret::RCLONE_CONF_BASE64 decoded to an empty file."
+            exit 1
+          fi
+
+          remotes="$(rclone listremotes)"
+          if ! grep -qx 'gdrive:' <<<"$remotes"; then
+            echo "::error title=Bad rclone.conf::The config must contain a remote named [gdrive]."
+            exit 1
+          fi
+
+          # Shared sync rules (used by restore, auto-save and final backup).
+          # Only things that cannot work on another machine are skipped:
+          # Electron/Chromium instance locks and sockets. Everything else is saved.
+          cat > "$RUNNER_TEMP/rclone-filter.txt" <<'EOF'
+          - Singleton*
+          - *.sock
+          EOF
+
+          mkdir -p workspace
+          # Creates the folder on the first ever run (and proves the login works).
+          rclone mkdir gdrive:antigravity-workspace
+          rclone copy gdrive:antigravity-workspace ./workspace \
+            --links --filter-from "$RUNNER_TEMP/rclone-filter.txt" --create-empty-src-dirs --verbose
+
+          mkdir -p "$APP_HOME_DIR"
+
+          # Safety marker: later syncs only run if the restore really succeeded,
+          # so an empty ./workspace can never wipe the Drive folder.
+          touch "$RUNNER_TEMP/restore_ok"
+          echo "Restored $(find workspace -type f | wc -l) file(s) into ./workspace"
+          echo "App data folder: $APP_HOME_DIR ($(find "$APP_HOME_DIR" -type f | wc -l) file(s))"
+
+      # ------------------------------------------------------------------
+      - name: Launch Service & Tunnel
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          export LOG_DIR="$RUNNER_TEMP/logs"   # exported: the helper scripts below read it
+          mkdir -p "$LOG_DIR"
+          echo "LOG_DIR=$LOG_DIR" >> "$GITHUB_ENV"
+          rm -f "$RUNNER_TEMP/stop"
+
+          # ---- helper scripts (also reused by later steps) ----
+          # Re-runs a command whenever it exits, until the stop file appears.
+          cat > "$RUNNER_TEMP/respawn.sh" <<'EOF'
+          #!/usr/bin/env bash
+          name="$1"; shift
+          while [ ! -f "$RUNNER_TEMP/stop" ]; do
+            started=$(date +%s)
+            "$@"
+            rc=$?
+            if [ -f "$RUNNER_TEMP/stop" ]; then break; fi
+            ran=$(( $(date +%s) - started ))
+            echo "[$(date -u +%H:%M:%S)] $name exited (code $rc) after ${ran}s - restarting"
+            if [ "$ran" -lt 5 ]; then sleep 5; else sleep 1; fi
+          done
+          EOF
+
+          # Starts a cloudflared quick tunnel and prints its URL. Used at start-up
+          # and again by the watchdog if the tunnel ever dies.
+          cat > "$RUNNER_TEMP/tunnel.sh" <<'EOF'
+          #!/usr/bin/env bash
+          LOG_DIR="${LOG_DIR:-$RUNNER_TEMP/logs}"
+          mkdir -p "$LOG_DIR"
+          URL=""
+          for attempt in 1 2 3; do
+            : > "$LOG_DIR/cloudflared.log"
+            nohup cloudflared tunnel --no-autoupdate --url "http://localhost:${APP_PORT}" \
+              > "$LOG_DIR/cloudflared.log" 2>&1 < /dev/null &
+            pid=$!
+            echo "$pid" > "$RUNNER_TEMP/tunnel.pid"
+
+            for _ in $(seq 1 60); do
+              URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" \
+                | grep -v '^https://api\.' | head -n 1 || true)"
+              if [ -n "$URL" ]; then break; fi
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            if [ -n "$URL" ]; then break; fi
+
+            echo "Tunnel attempt $attempt failed. cloudflared log:"
+            tail -n 20 "$LOG_DIR/cloudflared.log" || true
+            kill "$pid" 2>/dev/null || true
+            sleep 5
+          done
+
+          if [ -z "$URL" ]; then
+            echo "::error title=Tunnel failed::Could not obtain a trycloudflare.com URL after 3 attempts."
+            exit 1
+          fi
+
+          # Give the tunnel a moment to finish registering (not fatal if it is slow).
+          for _ in $(seq 1 30); do
+            if grep -q 'Registered tunnel connection' "$LOG_DIR/cloudflared.log"; then break; fi
+            sleep 1
+          done
+
+          echo "$URL" > "$RUNNER_TEMP/tunnel.url"
+          echo ""
+          echo "=========================================================="
+          echo "  TUNNEL URL:  $URL"
+          echo "=========================================================="
+          echo ""
+          echo "::notice title=Tunnel URL::$URL"
+          {
+            echo "### Tunnel is live"
+            echo ""
+            echo "$URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+          EOF
+
+          # Tells the Cloudflare Worker (if configured) where the tunnel is now.
+          cat > "$RUNNER_TEMP/register.sh" <<'EOF'
+          #!/usr/bin/env bash
+          if [ -z "${WORKER_URL:-}" ] || [ -z "${WORKER_TOKEN:-}" ]; then
+            echo "WORKER_URL / WORKER_TOKEN not set - skipping."
+            exit 0
+          fi
+          url="$(cat "$RUNNER_TEMP/tunnel.url" 2>/dev/null || true)"
+          if [ -z "$url" ]; then
+            echo "::warning title=Worker registration::no tunnel URL yet"
+            exit 0
+          fi
+          if curl -fsS --retry 3 --retry-delay 3 -X POST "${WORKER_URL%/}/__register" \
+              -H "Authorization: Bearer ${WORKER_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "{\"url\":\"${url}\"}"; then
+            echo ""
+            echo "Registered. Stable address: ${WORKER_URL%/}"
+          else
+            echo "::warning title=Worker registration failed::The tunnel still works at ${url}"
+          fi
+          exit 0
+          EOF
+
+          # Opens links (e.g. Google sign-in) in the browser installed on the runner.
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/open-browser" <<'EOF'
+          #!/usr/bin/env bash
+          for b in google-chrome google-chrome-stable chromium-browser chromium microsoft-edge; do
+            if command -v "$b" >/dev/null 2>&1; then
+              exec "$b" --no-sandbox --disable-gpu --disk-cache-dir=/tmp/browser-cache \
+                --no-first-run --no-default-browser-check "$@"
+            fi
+          done
+          if command -v firefox >/dev/null 2>&1; then exec firefox "$@"; fi
+          echo "open-browser: no browser found" >&2
+          exit 1
+          EOF
+          chmod +x "$RUNNER_TEMP/respawn.sh" "$RUNNER_TEMP/tunnel.sh" "$RUNNER_TEMP/register.sh" "$RUNNER_TEMP/bin/open-browser"
+
+          wait_port() {
+            local i
+            for i in $(seq 1 "$2"); do
+              if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then return 0; fi
+              sleep 1
             done
             return 1
           }
 
-          install_first libatk-bridge2.0-0t64 libatk-bridge2.0-0 || true
-          install_first libasound2t64 libasound2 || true
+          # ---- persistent home for the app ----
+          APP_HOME="$GITHUB_WORKSPACE/$APP_HOME_DIR"
+          mkdir -p "$APP_HOME/.config" "$APP_HOME/.local/share/applications" "$APP_HOME/.local/state" "$APP_HOME/.cache"
 
-          test -n "${ANTIGRAVITY_INSTALLER_URL:-}" || { echo "Set vars.ANTIGRAVITY_INSTALLER_URL"; exit 1; }
-          test -n "${ANTIGRAVITY_INSTALLER_SHA256:-}" || { echo "Set secrets.ANTIGRAVITY_INSTALLER_SHA256"; exit 1; }
-
-          curl -fsSL "$ANTIGRAVITY_INSTALLER_URL" -o /tmp/antigravity-installer.sh
-          echo "${ANTIGRAVITY_INSTALLER_SHA256}  /tmp/antigravity-installer.sh" | sha256sum -c -
-          sudo -E bash /tmp/antigravity-installer.sh --all --no-nautilus
-
-          if [ "$APP_CHOICE" = "ide" ]; then
-            command -v antigravity-ide >/dev/null
-          else
-            command -v antigravity >/dev/null
+          # Headless runners have no OS keyring. Tell Electron/VS Code-based apps to keep
+          # secrets in a file (inside the saved folder) instead. Only created if missing.
+          ARGV="$APP_HOME/.antigravity-ide/argv.json"
+          if [ ! -e "$ARGV" ]; then
+            mkdir -p "$(dirname "$ARGV")"
+            printf '{\n  "password-store": "basic"\n}\n' > "$ARGV"
           fi
 
-      - name: Restore state from Drive
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.config/rclone" "$HOME/.gemini" "$HOME/.config/Antigravity"
+          # Applied to the app only (rclone and cloudflared keep the real HOME).
+          APP_ENV=(
+            "HOME=$APP_HOME"
+            "XDG_CONFIG_HOME=$APP_HOME/.config"
+            "XDG_DATA_HOME=$APP_HOME/.local/share"
+            "XDG_STATE_HOME=$APP_HOME/.local/state"
+            "XDG_CACHE_HOME=$APP_HOME/.cache"
+            "AGY_ACP_FORCE_FILE_STORAGE=1"
+            "PORT=$APP_PORT"
+          )
+          echo "App HOME: $APP_HOME"
 
-          test -n "${RCLONE_CONFIG_B64:-}" || { echo "Missing secrets.RCLONE_CONFIG_B64"; exit 1; }
-          printf '%s' "$RCLONE_CONFIG_B64" | tr -d '\n\r ' | base64 -d > "$HOME/.config/rclone/rclone.conf"
-          rclone lsd gdrive: >/dev/null
-
-          restore_dir() {
-            local remote="$1" dest="$2"
-            if rclone lsf "$remote" >/dev/null 2>&1; then
-              mkdir -p "$dest"
-              rclone copy "$remote" "$dest" --transfers 8
+          if [ "$APP_MODE" = "gui" ]; then
+            # ================= GUI: virtual desktop shown in the browser =================
+            if [ ! -x "${IDE_BIN:-}" ]; then
+              echo "::error title=IDE missing::Antigravity IDE is not installed (IDE_BIN='${IDE_BIN:-}')."
+              exit 1
             fi
-          }
-
-          restore_dir "gdrive:Antigravity_Backup/gui_config" "$HOME/.config/Antigravity"
-          restore_dir "gdrive:Antigravity_Backup/project_files" "$GITHUB_WORKSPACE"
-
-          if ! rclone lsf "gdrive:Antigravity_Backup/gemini_state" >/dev/null 2>&1 && \
-             [ -n "${GEMINI_CONFIG_B64:-}" ]; then
-            printf '%s' "$GEMINI_CONFIG_B64" | tr -d '\n\r ' | base64 -d | tar -xz -C "$HOME/.gemini"
-          else
-            restore_dir "gdrive:Antigravity_Backup/gemini_state" "$HOME/.gemini"
-          fi
-
-      - name: Start GUI and localhost-only noVNC
-        run: |
-          set -euo pipefail
-          export DISPLAY=:99
-          export PATH="$HOME/.local/bin:$PATH"
-          export BACKUP_EVERY="${BACKUP_EVERY:-10}"
-
-          backup_now() {
-            echo "[Sync] Backup at $(date -u)"
-            rclone copy "$HOME/.gemini" "gdrive:Antigravity_Backup/gemini_state" \
-              --exclude "*.lock" --transfers 8 || true
-            rclone copy "$HOME/.config/Antigravity" "gdrive:Antigravity_Backup/gui_config" \
-              --exclude "*.lock" --exclude "Cache/**" --exclude "GPUCache/**" --transfers 8 || true
-            rclone copy "$GITHUB_WORKSPACE" "gdrive:Antigravity_Backup/project_files" \
-              --exclude ".git/**" --exclude ".github/**" \
-              --exclude "node_modules/**" --exclude "__pycache__/**" --transfers 8 || true
-          }
-          trap backup_now EXIT INT TERM
-
-          test -n "${VNC_PASSWORD:-}" || { echo "Set secrets.VNC_PASSWORD"; exit 1; }
-
-          Xvfb :99 -screen 0 "$RESOLUTION" -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
-          sleep 2
-          openbox >/tmp/openbox.log 2>&1 &
-          sleep 1
-
-          x11vnc -storepasswd "$VNC_PASSWORD" /tmp/vncpass
-          x11vnc -display :99 -localhost -forever -shared -rfbport 5900 -rfbauth /tmp/vncpass \
-            >/tmp/x11vnc.log 2>&1 &
-          sleep 1
-
-          # localhost only; reach it with: ssh -L 6080:localhost:6080 user@runner
-          websockify --web=/usr/share/novnc/ localhost:6080 localhost:5900 \
-            >/tmp/novnc.log 2>&1 &
-          sleep 2
-
-          if [ "$APP_CHOICE" = "ide" ]; then
-            BIN=antigravity-ide
-          else
-            BIN=antigravity
-          fi
-          command -v "$BIN" >/dev/null
-
-          app_args=()
-          [ -d "$GITHUB_WORKSPACE" ] && app_args+=("$GITHUB_WORKSPACE")
-          nohup "$BIN" "${app_args[@]}" >/tmp/antigravity-gui.log 2>&1 &
-
-          echo "=================================================================="
-          echo "Open locally on the runner:"
-          echo "  http://localhost:6080/vnc.html?autoconnect=true&resize=scale"
-          echo "Open remotely:"
-          echo "  ssh -L 6080:localhost:6080 user@<runner-host>"
-          echo "=================================================================="
-
-          for i in $(seq 1 320); do
-            echo "[Minute $i/320] $(date -u)"
-            if (( i % BACKUP_EVERY == 0 )); then
-              backup_now
+            if [ ! -d /usr/share/novnc ] || [ ! -f /usr/share/novnc/vnc.html ]; then
+              echo "::error title=noVNC missing::/usr/share/novnc/vnc.html not found."
+              exit 1
             fi
-            sleep 60
+            APP_ENV+=("DISPLAY=$DISPLAY_NUM" "BROWSER=$RUNNER_TEMP/bin/open-browser" "LIBGL_ALWAYS_SOFTWARE=1")
+            IDE_FLAGS=(--no-sandbox --disable-gpu --disable-dev-shm-usage --password-store=basic)
+
+            # Let the Google sign-in redirect (antigravity-ide://...) come back to the IDE.
+            cat > "$APP_HOME/.local/share/applications/antigravity-ide.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Antigravity IDE
+          Exec=$IDE_BIN ${IDE_FLAGS[*]} --open-url %U
+          NoDisplay=true
+          MimeType=x-scheme-handler/antigravity-ide;
+          EOF
+            env "${APP_ENV[@]}" xdg-mime default antigravity-ide.desktop x-scheme-handler/antigravity-ide \
+              || echo "::warning title=Sign-in handler::could not register the antigravity-ide:// link handler"
+
+            # 1. virtual screen
+            xnum="${DISPLAY_NUM#:}"
+            nohup Xvfb "$DISPLAY_NUM" -screen 0 "$SCREEN_SIZE" -nolisten tcp > "$LOG_DIR/xvfb.log" 2>&1 < /dev/null &
+            echo $! > "$RUNNER_TEMP/xvfb.pid"
+            for _ in $(seq 1 30); do
+              if [ -S "/tmp/.X11-unix/X${xnum}" ]; then break; fi
+              sleep 1
+            done
+            if [ ! -S "/tmp/.X11-unix/X${xnum}" ]; then
+              echo "::error title=Xvfb failed::virtual screen $DISPLAY_NUM did not start."
+              cat "$LOG_DIR/xvfb.log" || true
+              exit 1
+            fi
+
+            # 2. window manager (new windows open maximized)
+            OB_ARGS=()
+            if [ -f /etc/xdg/openbox/rc.xml ]; then
+              sed 's#</applications>#<application class="*"><maximized>yes</maximized></application></applications>#' \
+                /etc/xdg/openbox/rc.xml > "$RUNNER_TEMP/openbox-rc.xml"
+              OB_ARGS=(--config-file "$RUNNER_TEMP/openbox-rc.xml")
+            fi
+            nohup bash "$RUNNER_TEMP/respawn.sh" openbox env "DISPLAY=$DISPLAY_NUM" openbox "${OB_ARGS[@]}" \
+              > "$LOG_DIR/openbox.log" 2>&1 < /dev/null &
+            echo $! > "$RUNNER_TEMP/openbox.pid"
+
+            # 3. VNC server (password protected, reachable only from this machine)
+            x11vnc -storepasswd "$VNC_PASSWORD" "$RUNNER_TEMP/vncpass" > /dev/null 2>&1
+            chmod 600 "$RUNNER_TEMP/vncpass"
+            nohup bash "$RUNNER_TEMP/respawn.sh" x11vnc x11vnc -display "$DISPLAY_NUM" \
+              -rfbauth "$RUNNER_TEMP/vncpass" -rfbport 5900 -localhost -forever -shared -noxdamage \
+              > "$LOG_DIR/x11vnc.log" 2>&1 < /dev/null &
+            echo $! > "$RUNNER_TEMP/x11vnc.pid"
+            if ! wait_port 5900 30; then
+              echo "::error title=VNC failed::x11vnc did not open port 5900."
+              tail -n 30 "$LOG_DIR/x11vnc.log" || true
+              exit 1
+            fi
+
+            # 4. the Antigravity IDE (restarted automatically if it ever exits)
+            cd workspace
+            nohup bash "$RUNNER_TEMP/respawn.sh" ide env "${APP_ENV[@]}" "$IDE_BIN" "${IDE_FLAGS[@]}" \
+              "$GITHUB_WORKSPACE/workspace" > "$LOG_DIR/ide.log" 2>&1 < /dev/null &
+            echo $! > "$RUNNER_TEMP/ide.pid"
+            cd "$GITHUB_WORKSPACE"
+
+            # 5. noVNC web page + WebSocket bridge on port 8080 (this is "the app on 8080")
+            NOVNC_WEB="$RUNNER_TEMP/novnc-web"
+            rm -rf "$NOVNC_WEB"
+            mkdir -p "$NOVNC_WEB"
+            cp -a /usr/share/novnc/. "$NOVNC_WEB/"
+            cat > "$NOVNC_WEB/index.html" <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>Antigravity</title>
+          <meta http-equiv="refresh" content="0; url=vnc.html?autoconnect=true&amp;resize=scale&amp;reconnect=true">
+          EOF
+            nohup bash "$RUNNER_TEMP/respawn.sh" app websockify --web "$NOVNC_WEB" --heartbeat 30 \
+              "$APP_PORT" localhost:5900 > "$LOG_DIR/app.log" 2>&1 < /dev/null &
+            APP_PID=$!
+          else
+            # ================= custom: run your own app on port 8080 =================
+            cd workspace
+            if [ -n "${APP_START_COMMAND:-}" ]; then
+              echo "Starting app: $APP_START_COMMAND"
+              nohup env "${APP_ENV[@]}" bash -c "$APP_START_COMMAND" > "$LOG_DIR/app.log" 2>&1 < /dev/null &
+            elif [ -f ./start.sh ]; then
+              echo "Starting app: bash ./start.sh"
+              nohup env "${APP_ENV[@]}" bash ./start.sh > "$LOG_DIR/app.log" 2>&1 < /dev/null &
+            else
+              echo "No start command or start.sh found - serving ./workspace with python http.server"
+              nohup env "${APP_ENV[@]}" python3 -m http.server "$APP_PORT" > "$LOG_DIR/app.log" 2>&1 < /dev/null &
+            fi
+            APP_PID=$!
+            cd "$GITHUB_WORKSPACE"
+          fi
+          echo "$APP_PID" > "$RUNNER_TEMP/app.pid"
+
+          # ---- wait until port 8080 answers ----
+          ready=0
+          for _ in $(seq 1 "$SERVER_WAIT_SECONDS"); do
+            if curl -s -o /dev/null --max-time 2 "http://localhost:${APP_PORT}/"; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              rc=0
+              wait "$APP_PID" || rc=$?
+              if [ "$rc" -ne 0 ]; then
+                echo "::error title=App crashed::The app exited with code $rc before port ${APP_PORT} opened."
+                tail -n 50 "$LOG_DIR/app.log" || true
+                exit 1
+              fi
+            fi
+            sleep 1
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error title=App not ready::Nothing answered on port ${APP_PORT} within ${SERVER_WAIT_SECONDS}s."
+            tail -n 50 "$LOG_DIR/app.log" || true
+            exit 1
+          fi
+          if [ "$APP_MODE" = "gui" ]; then
+            code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${APP_PORT}/vnc.html" || true)"
+            if [ "$code" != "200" ]; then
+              echo "::error title=noVNC page missing::/vnc.html returned HTTP $code."
+              exit 1
+            fi
+          fi
+          echo "App is answering on http://localhost:${APP_PORT}"
+
+          # ---- cloudflared quick tunnel (background) ----
+          bash "$RUNNER_TEMP/tunnel.sh"
+          echo "TUNNEL_URL=$(cat "$RUNNER_TEMP/tunnel.url")" >> "$GITHUB_ENV"
+          if [ "$APP_MODE" = "gui" ]; then
+            echo "Open the URL above and enter your VNC_PASSWORD to see the Antigravity desktop."
+          fi
+
+      # ------------------------------------------------------------------
+      # Optional: publishes the changing tunnel URL to the Cloudflare Worker in
+      # ./worker so you get one stable address. Skipped when secrets are unset.
+      - name: Register URL with Cloudflare Worker (optional)
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+        run: |
+          bash "$RUNNER_TEMP/register.sh"
+
+      # ------------------------------------------------------------------
+      - name: Auto-Save Loop
+        run: |
+          cat > "$RUNNER_TEMP/autosave.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -u
+          cd "$GITHUB_WORKSPACE"
+          log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+          deadline=$(( JOB_START_EPOCH + MAX_RUNTIME_SECONDS ))
+          log "Auto-save started: every ${SYNC_INTERVAL_SECONDS}s until $(date -u -d "@${deadline}" +%H:%M:%S) UTC"
+
+          while true; do
+            remaining=$(( deadline - $(date +%s) ))
+            if [ "$remaining" -le 0 ]; then break; fi
+            nap="$SYNC_INTERVAL_SECONDS"
+            if [ "$remaining" -lt "$nap" ]; then nap="$remaining"; fi
+            sleep "$nap"
+
+            log "Syncing ./workspace -> gdrive:antigravity-workspace"
+            rclone sync ./workspace gdrive:antigravity-workspace \
+              --links --filter-from "$RUNNER_TEMP/rclone-filter.txt" --verbose --stats-one-line
+            rc=$?
+            if [ "$rc" -eq 0 ]; then log "Sync OK"; else log "WARNING: sync failed (exit $rc), will retry next cycle"; fi
+          done
+          log "Auto-save loop finished"
+          EOF
+
+          nohup bash "$RUNNER_TEMP/autosave.sh" > "$LOG_DIR/autosave.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/autosave.pid"
+          sleep 1
+          cat "$LOG_DIR/autosave.log"
+
+      # ------------------------------------------------------------------
+      # Holds the job open until the auto-save loop reaches its deadline, and
+      # restarts the tunnel if it ever drops.
+      - name: Keep Alive
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+        run: |
+          pid="$(cat "$RUNNER_TEMP/autosave.pid")"
+          echo "Service is up. Tunnel URL: $(cat "$RUNNER_TEMP/tunnel.url")"
+
+          n=0
+          while kill -0 "$pid" 2>/dev/null; do
+            sleep "$WATCHDOG_INTERVAL_SECONDS"
+            n=$((n + 1))
+
+            tpid="$(cat "$RUNNER_TEMP/tunnel.pid" 2>/dev/null || true)"
+            if [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; then
+              echo "::warning title=Tunnel stopped::cloudflared exited - starting a new tunnel (the URL changes)."
+              if bash "$RUNNER_TEMP/tunnel.sh"; then
+                bash "$RUNNER_TEMP/register.sh"
+              fi
+            fi
+
+            if [ $((n % 10)) -eq 0 ]; then
+              left=$(( (JOB_START_EPOCH + MAX_RUNTIME_SECONDS - $(date +%s)) / 60 ))
+              echo "---- heartbeat: about ${left} min left | tunnel: $(cat "$RUNNER_TEMP/tunnel.url") ----"
+              for f in app.pid ide.pid; do
+                if [ -f "$RUNNER_TEMP/$f" ] && ! kill -0 "$(cat "$RUNNER_TEMP/$f")" 2>/dev/null; then
+                  echo "::warning title=Process stopped::${f%.pid} is no longer running."
+                fi
+              done
+              tail -n 3 "$LOG_DIR/autosave.log" || true
+            fi
+          done
+
+          echo "Auto-save loop ended - handing over to the final backup."
+          cat "$LOG_DIR/autosave.log" || true
+
+      # ------------------------------------------------------------------
+      - name: Final Backup
+        if: always()
+        run: |
+          if [ ! -f "$RUNNER_TEMP/restore_ok" ]; then
+            echo "::warning title=Final backup skipped::Drive was never restored, so syncing could overwrite your files."
+            exit 0
+          fi
+
+          # Tell every auto-restart wrapper to stop restarting things.
+          touch "$RUNNER_TEMP/stop"
+
+          # Stop the auto-save loop so it cannot overlap with the final sync.
+          if [ -f "$RUNNER_TEMP/autosave.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/autosave.pid")" 2>/dev/null || true
+            pkill -x rclone 2>/dev/null || true
+            sleep 1
+          fi
+
+          descendants() {
+            local c
+            for c in $(pgrep -P "$1" 2>/dev/null || true); do
+              echo "$c"
+              descendants "$c"
+            done
+          }
+
+          # stop_pids <grace seconds> <pid file>...
+          # SIGTERM the main processes first so the app can flush its databases and
+          # shut its own helpers down; SIGKILL whatever is left after the grace period.
+          stop_pids() {
+            local grace="$1" f p all="" top="" alive
+            shift
+            for f in "$@"; do
+              if [ -f "$RUNNER_TEMP/$f" ]; then
+                p="$(cat "$RUNNER_TEMP/$f")"
+                if [ -n "$p" ]; then
+                  all="$all $(descendants "$p") $p"
+                  top="$top $p $(pgrep -P "$p" 2>/dev/null || true)"
+                fi
+              fi
+            done
+            for p in $top; do kill -TERM "$p" 2>/dev/null || true; done
+            for _ in $(seq 1 "$grace"); do
+              alive=0
+              for p in $all; do
+                if kill -0 "$p" 2>/dev/null; then alive=1; fi
+              done
+              if [ "$alive" -eq 0 ]; then break; fi
+              sleep 1
+            done
+            for p in $all; do kill -KILL "$p" 2>/dev/null || true; done
+          }
+
+          # IDE / app first (up to 30 s to save its state), then the display stack.
+          stop_pids 30 ide.pid app.pid
+          stop_pids 5 x11vnc.pid openbox.pid xvfb.pid tunnel.pid
+
+          echo "Final backup: ./workspace -> gdrive:antigravity-workspace"
+          rclone sync ./workspace gdrive:antigravity-workspace \
+            --links --filter-from "$RUNNER_TEMP/rclone-filter.txt" --verbose
+          echo "Final backup complete."
